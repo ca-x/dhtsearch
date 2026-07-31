@@ -19,12 +19,39 @@ import (
 
 // Torrent is one indexed torrent record.
 type Torrent struct {
-	InfoHash  string        `json:"info_hash"`
-	Name      string        `json:"name"`
-	TotalSize int64         `json:"total_size"`
-	FileCount int           `json:"file_count"`
-	Files     []filter.File `json:"files"`
-	CreatedAt int64         `json:"created_at"`
+	InfoHash string `json:"info_hash"`
+	Name     string `json:"name"`
+	Category string `json:"category"`
+	// Classification metadata is written on ingest but not exposed as part of
+	// the torrent payload; public results only need Category.
+	CategoryConfidence float64       `json:"-"`
+	CategoryReason     string        `json:"-"`
+	TotalSize          int64         `json:"total_size"`
+	FileCount          int           `json:"file_count"`
+	Files              []filter.File `json:"files"`
+	CreatedAt          int64         `json:"created_at"`
+}
+
+const (
+	CategoryGeneral = "general"
+	CategoryAdult   = "adult"
+	CategorySpam    = "spam"
+)
+
+// SearchFilter controls which classified rows are visible. The zero value is
+// safe for public search: adult and spam rows are excluded.
+type SearchFilter struct {
+	IncludeAdult bool
+	Category     string
+}
+
+// Classification is a persisted moderation decision. Categories live in a
+// separate table so the taxonomy can expand without widening torrent rows.
+type Classification struct {
+	InfoHash   string
+	Category   string
+	Confidence float64
+	Reason     string
 }
 
 // Candidate is the slim projection of a torrent handed to the moderation
@@ -72,13 +99,20 @@ CREATE TABLE IF NOT EXISTS stats (
 	key   TEXT PRIMARY KEY,
 	value INTEGER NOT NULL
 );
--- Infohashes removed by moderation. Kept so the crawler cannot re-add (and
--- re-pay to re-classify) a torrent that was already rejected.
+-- Permanent removals (for example copyright). Adult/spam decisions live in
+-- categories so those records remain available to explicit filtered views.
 CREATE TABLE IF NOT EXISTS blocked (
 	info_hash  TEXT PRIMARY KEY,
 	reason     TEXT NOT NULL,
 	name       TEXT NOT NULL,
 	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS categories (
+	info_hash   TEXT PRIMARY KEY,
+	category    TEXT NOT NULL,
+	confidence  REAL NOT NULL DEFAULT 1,
+	reason      TEXT NOT NULL DEFAULT '',
+	reviewed_at INTEGER NOT NULL DEFAULT 0
 );`
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -105,6 +139,10 @@ CREATE TABLE IF NOT EXISTS blocked (
 		db.Close()
 		return nil, fmt.Errorf("migrate files_json to files: %w", err)
 	}
+	if err := migrateLegacyModerationBlocks(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate legacy moderation blocks: %w", err)
+	}
 	// Partial index: only unreviewed rows are indexed, so it stays tiny and the
 	// moderation sweep never scans the full table. Created after the migration
 	// above so the column it filters on is guaranteed to exist.
@@ -120,6 +158,11 @@ CREATE TABLE IF NOT EXISTS blocked (
 		ON torrents(created_at DESC)`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create created_at index: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_categories_category
+		ON categories(category, info_hash)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create category index: %w", err)
 	}
 	if err := ensureFTS5(db); err != nil {
 		db.Close()
@@ -172,6 +215,39 @@ END;`
 	}
 	_, err := db.Exec(`INSERT OR IGNORE INTO stats(key, value) VALUES ('fts5_trigram_v1', 1)`)
 	return err
+}
+
+// migrateLegacyModerationBlocks converts adult/spam hashes created by the old
+// destructive moderation flow into category placeholders. The torrent rows
+// no longer exist, but removing these hashes from blocked lets the crawler
+// restore their metadata; the placeholder keeps them hidden in the meantime
+// and immediately classifies them when they are rediscovered.
+func migrateLegacyModerationBlocks(db *sql.DB) error {
+	var migrated int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM stats WHERE key = 'legacy_block_categories_v1'`).Scan(&migrated); err != nil {
+		return err
+	}
+	if migrated != 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO categories (info_hash, category, confidence, reason, reviewed_at)
+		SELECT info_hash, reason, 1, 'migrated from legacy block: ' || name, created_at
+		FROM blocked WHERE reason IN ('adult', 'spam')
+		ON CONFLICT(info_hash) DO NOTHING`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM blocked WHERE reason IN ('adult', 'spam')`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO stats(key, value) VALUES ('legacy_block_categories_v1', 1)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Shared zstd coders. EncodeAll/DecodeAll on a nil-stream coder are safe for
@@ -289,57 +365,84 @@ func migrateFilesBlob(db *sql.DB) error {
 	return nil
 }
 
-// Upsert inserts a torrent, ignoring duplicates (same info hash) and
-// infohashes previously rejected by moderation.
+// Upsert inserts a torrent, ignoring duplicates (same info hash) and hashes
+// explicitly blocked for reasons such as copyright removal. Adult/spam
+// moderation uses categories and does not add hashes to blocked.
 func (s *Store) Upsert(t Torrent) error {
 	fj, err := json.Marshal(t.Files)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(
 		`INSERT OR IGNORE INTO torrents (info_hash, name, total_size, file_count, files, created_at)
 		 SELECT ?, ?, ?, ?, ?, ?
 		 WHERE NOT EXISTS (SELECT 1 FROM blocked WHERE info_hash = ?)`,
 		t.InfoHash, t.Name, t.TotalSize, t.FileCount, compressFiles(fj), t.CreatedAt, t.InfoHash)
-	return err
+	if err != nil {
+		return err
+	}
+	if t.Category != "" && t.Category != CategoryGeneral {
+		confidence := t.CategoryConfidence
+		if confidence <= 0 || confidence > 1 {
+			confidence = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO categories (info_hash, category, confidence, reason, reviewed_at)
+			SELECT ?, ?, ?, ?, 0 WHERE EXISTS (SELECT 1 FROM torrents WHERE info_hash = ?)
+			ON CONFLICT(info_hash) DO UPDATE SET category = excluded.category,
+				confidence = excluded.confidence, reason = excluded.reason`,
+			t.InfoHash, t.Category, confidence, t.CategoryReason, t.InfoHash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// maxKeywords bounds how many query keywords turn into LIKE conditions.
-// Each keyword adds two LIKE evaluations per scanned row, so an unbounded
-// list lets one request multiply its own scan cost ~100x. Past a handful of
-// keywords extra terms only narrow an already tiny result set; the tail is
-// ignored.
+// maxKeywords bounds the MATCH expression and any short-term LIKE filters.
+// Past a handful of keywords extra terms only narrow an already small result
+// set, while making parsing and fallback evaluation more expensive.
 const maxKeywords = 8
 
 // selectCols is the projection shared by Search and Latest, decoded by
 // scanTorrents.
-const selectCols = `SELECT info_hash, IIF(clean_name <> '', clean_name, name),
-	total_size, file_count, files, created_at FROM torrents`
+const selectCols = `SELECT t.info_hash, IIF(t.clean_name <> '', t.clean_name, t.name),
+	COALESCE(c.category, 'general'), t.total_size, t.file_count, t.files, t.created_at
+	FROM torrents t LEFT JOIN categories c ON c.info_hash = t.info_hash`
+
+func searchFilterSQL(filter SearchFilter) (string, []interface{}) {
+	if filter.Category != "" {
+		return `COALESCE(c.category, 'general') = ?`, []interface{}{filter.Category}
+	}
+	if filter.IncludeAdult {
+		return `COALESCE(c.category, 'general') <> 'spam'`, nil
+	}
+	return `COALESCE(c.category, 'general') NOT IN ('adult', 'spam')`, nil
+}
+
+func firstSearchFilter(filters []SearchFilter) SearchFilter {
+	if len(filters) == 0 {
+		return SearchFilter{}
+	}
+	return filters[0]
+}
 
 // Search finds torrents whose name contains every space-separated keyword
 // of query (AND semantics), ranked by relevance and then recency. Terms of
 // three or more codepoints use the FTS5 trigram index. Short terms retain the
 // old LIKE behavior; when mixed with longer terms they only scan the rows
-// already narrowed by FTS. An empty query returns the latest additions.
-func (s *Store) Search(ctx context.Context, query string, page, pageSize int) (items []Torrent, total int, err error) {
+// already narrowed by FTS. The zero-value filter excludes adult and spam.
+func (s *Store) Search(ctx context.Context, query string, page, pageSize int, filters ...SearchFilter) (items []Torrent, total int, err error) {
 	if page < 1 {
 		page = 1
 	}
+	filterWhere, filterArgs := searchFilterSQL(firstSearchFilter(filters))
 	keywords := strings.Fields(query)
 	if len(keywords) > maxKeywords {
 		keywords = keywords[:maxKeywords]
-	}
-	if len(keywords) == 0 {
-		if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM torrents`).Scan(&total); err != nil {
-			return nil, 0, err
-		}
-		rows, qerr := s.db.QueryContext(ctx,
-			selectCols+` ORDER BY created_at DESC LIMIT ? OFFSET ?`, pageSize, (page-1)*pageSize)
-		if qerr != nil {
-			return nil, 0, qerr
-		}
-		items, err = scanTorrents(rows)
-		return items, total, err
 	}
 
 	var ftsTerms, shortTerms []string
@@ -351,12 +454,13 @@ func (s *Store) Search(ctx context.Context, query string, page, pageSize int) (i
 		}
 	}
 
-	from := ` FROM torrents t`
-	var conds []string
-	args := make([]interface{}, 0, 1+len(shortTerms)*2)
+	from := ` FROM torrents t LEFT JOIN categories c ON c.info_hash = t.info_hash`
+	conds := []string{filterWhere}
+	args := append([]interface{}{}, filterArgs...)
 	order := ` ORDER BY t.created_at DESC`
 	if len(ftsTerms) > 0 {
-		from = ` FROM torrents_fts JOIN torrents t ON t.rowid = torrents_fts.rowid`
+		from = ` FROM torrents_fts JOIN torrents t ON t.rowid = torrents_fts.rowid
+			LEFT JOIN categories c ON c.info_hash = t.info_hash`
 		conds = append(conds, `torrents_fts MATCH ?`)
 		args = append(args, strings.Join(ftsTerms, " AND "))
 		order = ` ORDER BY bm25(torrents_fts), t.created_at DESC`
@@ -370,7 +474,8 @@ func (s *Store) Search(ctx context.Context, query string, page, pageSize int) (i
 		return nil, 0, err
 	}
 	q := `SELECT t.info_hash, IIF(t.clean_name <> '', t.clean_name, t.name),
-		t.total_size, t.file_count, t.files, t.created_at` + from + where + order + ` LIMIT ? OFFSET ?`
+		COALESCE(c.category, 'general'), t.total_size, t.file_count, t.files, t.created_at` +
+		from + where + order + ` LIMIT ? OFFSET ?`
 	rows, err := s.db.QueryContext(ctx, q, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		return nil, 0, err
@@ -382,12 +487,14 @@ func (s *Store) Search(ctx context.Context, query string, page, pageSize int) (i
 // Latest returns a page of the newest torrents without counting the table.
 // It walks the created_at index, so its cost is O(pageSize + offset) — the
 // cheap path the landing page should take instead of Search("").
-func (s *Store) Latest(ctx context.Context, page, pageSize int) ([]Torrent, error) {
+func (s *Store) Latest(ctx context.Context, page, pageSize int, filters ...SearchFilter) ([]Torrent, error) {
 	if page < 1 {
 		page = 1
 	}
+	where, args := searchFilterSQL(firstSearchFilter(filters))
+	args = append(args, pageSize, (page-1)*pageSize)
 	rows, err := s.db.QueryContext(ctx,
-		selectCols+` ORDER BY created_at DESC LIMIT ? OFFSET ?`, pageSize, (page-1)*pageSize)
+		selectCols+` WHERE `+where+` ORDER BY t.created_at DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +508,7 @@ func scanTorrents(rows *sql.Rows) (items []Torrent, err error) {
 	for rows.Next() {
 		var t Torrent
 		var fb []byte
-		if err := rows.Scan(&t.InfoHash, &t.Name, &t.TotalSize, &t.FileCount, &fb, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.InfoHash, &t.Name, &t.Category, &t.TotalSize, &t.FileCount, &fb, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		fj, err := decompressFiles(fb)
@@ -455,6 +562,49 @@ func (s *Store) MarkReviewed(hashes []string, ts int64) error {
 	return err
 }
 
+// Classify stores moderation decisions and marks the matching torrents as
+// reviewed in one transaction. No torrent row is deleted.
+func (s *Store) Classify(items []Classification, ts int64) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	up, err := tx.Prepare(`INSERT INTO categories
+		(info_hash, category, confidence, reason, reviewed_at)
+		SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM torrents WHERE info_hash = ?)
+		ON CONFLICT(info_hash) DO UPDATE SET category = excluded.category,
+			confidence = excluded.confidence, reason = excluded.reason,
+			reviewed_at = excluded.reviewed_at`)
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	mark, err := tx.Prepare(`UPDATE torrents SET reviewed_at = ? WHERE info_hash = ?`)
+	if err != nil {
+		return err
+	}
+	defer mark.Close()
+	for _, item := range items {
+		confidence := item.Confidence
+		if confidence < 0 {
+			confidence = 0
+		} else if confidence > 1 {
+			confidence = 1
+		}
+		if _, err := up.Exec(item.InfoHash, item.Category, confidence, item.Reason, ts, item.InfoHash); err != nil {
+			return err
+		}
+		if _, err := mark.Exec(ts, item.InfoHash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // SetCleanNames records trimmed titles. clean is keyed by info hash and holds
 // the title with promotional text removed; the raw name column is left alone.
 // Returns the number of rows updated.
@@ -489,9 +639,10 @@ func (s *Store) SetCleanNames(clean map[string]string) (int64, error) {
 	return n, tx.Commit()
 }
 
-// Block deletes the named torrents and records them as rejected so the
-// crawler cannot re-add them. names must be parallel to hashes; it is stored
-// only for the audit trail. Returns the number of rows actually deleted.
+// Block permanently removes named torrents and records them so the crawler
+// cannot re-add them. This is reserved for hard removals such as copyright;
+// adult/spam moderation uses Classify instead. names must be parallel to
+// hashes and is stored only for the audit trail.
 func (s *Store) Block(hashes, names []string, reason string, ts int64) (int64, error) {
 	if len(hashes) == 0 {
 		return 0, nil
@@ -532,7 +683,7 @@ func (s *Store) Block(hashes, names []string, reason string, ts int64) (int64, e
 	return n, tx.Commit()
 }
 
-// BlockedCount returns the number of moderation-rejected infohashes.
+// BlockedCount returns the number of permanently rejected infohashes.
 func (s *Store) BlockedCount(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocked`).Scan(&n)
@@ -583,6 +734,35 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM torrents`).Scan(&n)
 	return n, err
+}
+
+// CountSearchable returns the total visible under filter.
+func (s *Store) CountSearchable(ctx context.Context, filter SearchFilter) (int, error) {
+	where, args := searchFilterSQL(filter)
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM torrents t
+		LEFT JOIN categories c ON c.info_hash = t.info_hash WHERE `+where, args...).Scan(&n)
+	return n, err
+}
+
+// CategoryCounts returns the number of persisted rows per effective category.
+func (s *Store) CategoryCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(c.category, 'general'), COUNT(*)
+		FROM torrents t LEFT JOIN categories c ON c.info_hash = t.info_hash GROUP BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var category string
+		var count int64
+		if err := rows.Scan(&category, &count); err != nil {
+			return nil, err
+		}
+		out[category] = count
+	}
+	return out, rows.Err()
 }
 
 // Close closes the database.
